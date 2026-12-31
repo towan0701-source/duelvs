@@ -6439,7 +6439,7 @@
     // ↓↓ あなたのSupabaseプロジェクトの URL と anon key を貼り付けてください ↓↓
     const SUPABASE_CONFIG = {
       url: 'https://eblwxigkxvxhrykmcboh.supabase.co',
-      anonKey: 'Ysb_publishable_owmHoxtaRZaeHkf5UsWeuQ_7oSdCaUK'
+      anonKey: 'sb_publishable_owmHoxtaRZaeHkf5UsWeuQ_7oSdCaUK'
     };
 
     const Net = {
@@ -6474,7 +6474,7 @@
         if (!this.isConfigured()) return false;
         if (!this.sb) {
           this.sb = window.supabase.createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey, {
-            auth: { persistSession: true, detectSessionInUrl: false }
+            auth: { persistSession: true, detectSessionInUrl: true }
           });
         }
         const { data } = await this.sb.auth.getSession();
@@ -6495,11 +6495,15 @@
           return;
         }
         await this.init();
-        const { error } = await this.sb.auth.signInWithOAuth({
+        const { data, error } = await this.sb.auth.signInWithOAuth({
           provider: 'discord',
-          options: { redirectTo: location.href.split('#')[0] }
+          options: { redirectTo: location.href.split('#')[0], skipBrowserRedirect: false }
         });
-        if (error) { console.error(error); showToast('ログインに失敗しました: ' + error.message, 'error'); }
+        if (error) {
+          console.error('Discord OAuth error:', error);
+          showToast('ログインに失敗しました: ' + error.message, 'error');
+          showToast('※Supabaseの Authentication → URL Configuration に、このページのURLを登録してください', 'warn');
+        }
       },
       async logout() {
         if (this.sb) await this.sb.auth.signOut();
