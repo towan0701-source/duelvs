@@ -6791,6 +6791,8 @@
       },
       onMsg(m) {
         if (!m) return;
+        // NET監視チップ：受信したメッセージを画面右下に常時表示（通信の生死が一目で分かる）
+        try { const dbg2 = document.getElementById('net-debug'); if (dbg2) dbg2.textContent = 'NET: ' + (m.ev || m.t || '?') + ' ' + new Date().toLocaleTimeString(); } catch (e) {}
         if (m._id) {
           if (!this._seenMsgs) this._seenMsgs = new Set();
           if (this._seenMsgs.has(m._id)) return; // 二重経路（Realtime+ポーリング）の重複排除
@@ -6872,11 +6874,13 @@
             const recent = k => this._lastAnim[k] && (now2 - this._lastAnim[k] < 4000); // animイベントで既に再生した物はスキップ
             const brokenSelf = G.player.shields.length - pack.enemy.shields.length;
             const brokenOpp = G.enemy.shields.length - pack.player.shields.length;
-            if (brokenSelf > 0 && !recent('shield_break')) { SoundFX.shieldBreak(); showToast('🛡️ 自分のシールドがブレイクされた！', 'warn'); }
-            else if (brokenOpp > 0 && !recent('shield_break')) { SoundFX.shieldBreak(); showToast('⚔️ 相手のシールドをブレイク！', 'warn'); }
-            if (pack.enemy.hand.length > G.player.hand.length && !recent('play')) { SoundFX.draw(); }
+            if (brokenSelf > 0 && !recent('shield_break')) { showToast('🛡️ 自分のシールドがブレイクされた！', 'warn'); try { SoundFX.shieldBreak(); } catch (e) {} }
+            else if (brokenOpp > 0 && !recent('shield_break')) { showToast('⚔️ 相手のシールドをブレイク！', 'warn'); try { SoundFX.shieldBreak(); } catch (e) {} }
+            if (pack.enemy.hand.length > G.player.hand.length && !recent('play')) { try { SoundFX.draw(); } catch (e) {} }
+            const newSelfC = pack.enemy.battle.filter(b => !G.player.battle.some(x => x.uid === b.uid));
+            if (newSelfC.length && !recent('play')) { showToast(`「${newSelfC[0].card.name}」を召喚した`, 'success'); try { SoundFX.effect(); } catch (e) {} }
             const newOppC = pack.player.battle.filter(b => !G.enemy.battle.some(x => x.uid === b.uid));
-            if (newOppC.length && !recent('play')) { SoundFX.effect(); showToast(`相手は「${newOppC[0].card.name}」を出した`, 'info'); }
+            if (newOppC.length && !recent('play')) { showToast(`相手は「${newOppC[0].card.name}」を出した`, 'info'); try { SoundFX.effect(); } catch (e) {} }
           } catch (e2) { console.error('diff anim error:', e2); }
         }
         G = {
@@ -6960,14 +6964,20 @@
       },
 
       showAnim(m) {
-        // ゲスト側でホストと同じ演出を見せる（音+表示+S・トリガーはモーダル）
+        // ゲスト側でホストと同じ演出を見せる（表示を最優先し、音は個別に保護）
         try {
           this._lastAnim = this._lastAnim || {};
           this._lastAnim[m.k] = Date.now(); // 差分フォールバックとの重複再生を防ぐ
-          if (m.k === 'attack') { SoundFX.attack(); showToast(`⚔️ 相手「${m.name}」が攻撃！`, 'warn'); }
-          else if (m.k === 'shield_break') { SoundFX.shieldBreak(); showToast(`🛡️ 自分のシールドが${m.n}枚ブレイク！`, 'warn'); }
-          else if (m.k === 'play') { SoundFX.effect(); showToast(m.type === 'spell' ? `✨ 相手は「${m.name}」を詠唱！` : `相手は「${m.name}」を召喚`, 'info'); }
-          else if (m.k === 'cutin') {
+          if (m.k === 'attack') {
+            showToast(`⚔️ 相手「${m.name}」が攻撃！`, 'warn');
+            try { SoundFX.attack(); } catch (e) {}
+          } else if (m.k === 'shield_break') {
+            showToast(`🛡️ 自分のシールドが${m.n}枚ブレイク！`, 'warn');
+            try { SoundFX.shieldBreak(); } catch (e) {}
+          } else if (m.k === 'play') {
+            showToast(m.type === 'spell' ? `✨ 相手は「${m.name}」を詠唱！` : `相手は「${m.name}」を召喚`, 'info');
+            try { SoundFX.effect(); } catch (e) {}
+          } else if (m.k === 'cutin') {
             openGenericModal('⚡ S・トリガー！', `<p class=\"text-xs text-slate-200 text-center py-2\">「${m.name}」が発動！</p>`, [{ label: 'OK', onClick: closeGenericModal }], false);
             setTimeout(() => { try { const t2 = document.getElementById('modal-title'); if (t2 && String(t2.textContent).indexOf('S・トリガー') !== -1) closeGenericModal(); } catch (e) {} }, 1500);
           }
@@ -7038,6 +7048,15 @@
     ========================================================================= */
     window.onload = function () {
       loadUserData();
+      // 対戦画面にNET監視チップを追加（通信受信の可視化用）
+      const battleScr = document.getElementById('screen-battle');
+      if (battleScr && !document.getElementById('net-debug')) {
+        const dbg = document.createElement('div');
+        dbg.id = 'net-debug';
+        dbg.className = 'fixed bottom-1 right-1 z-[300] text-[9px] font-mono text-slate-400 bg-slate-950/80 border border-slate-700 rounded px-1.5 py-0.5 pointer-events-none';
+        dbg.textContent = 'NET: -';
+        battleScr.appendChild(dbg);
+      }
       startCardImagePreload(); // duel_(カードid).png を一括プリロード（完了まで「読み込み中」表示）
       initDeckSearchControls();
       updateHomeHeader();
