@@ -6459,6 +6459,7 @@
       stateTimer: null,
       pendingState: null,
       guestSel: null,        // ゲスト側の対象選択要求
+      lobbyRows: [],         // ロビーのプレイヤー一覧（dm_playersテーブルから取得）
       selWaiters: {},        // ホスト側: 選択ID → resolve
       selSeq: 0,
       blockWaiter: null,
@@ -6481,6 +6482,7 @@
         if (data && data.session) {
           this.user = data.session.user;
           this.name = this.displayName(this.user);
+          try { await this.sb.realtime.setAuth(); } catch (e) {}
           return true;
         }
         return false;
@@ -6506,60 +6508,92 @@
         }
       },
       async logout() {
+        if (this.sb && this.user) { try { await this.sb.from('dm_players').delete().eq('id', this.user.id); } catch (e) {} }
         if (this.sb) await this.sb.auth.signOut();
         this.leaveMatch();
         this.user = null; this.name = null;
         renderOnlineModal();
       },
 
-      /* ---- ロビー（Presenceでオンライン一覧・招待） ---- */
+      /* ---- ロビー（dm_players/dm_matches テーブル + Realtime postgres_changes） ---- */
       async joinLobby() {
         if (!this.sb || this.lobbyCh) return;
-        this.lobbyCh = this.sb.channel('dm-online-lobby', { config: { presence: { key: this.user.id } } });
+        if (this._lobbyTimer) clearInterval(this._lobbyTimer);
+        this.lobbyCh = this.sb.channel('dm-lobby-db');
         this.lobbyCh
-          .on('presence', { event: 'sync' }, () => renderOnlineModal())
-          .on('broadcast', { event: 'invite' }, ({ payload }) => this.onInvite(payload))
-          .on('broadcast', { event: 'invite_ok' }, ({ payload }) => this.onInviteOk(payload))
-          .on('broadcast', { event: 'invite_ng' }, ({ payload }) => { showToast((payload.fromName || '相手') + 'は対戦を拒否しました', 'warn'); renderOnlineModal(); })
-          .subscribe(async (status) => {
-            if (status === 'SUBSCRIBED') await this.lobbyCh.track({ uid: this.user.id, name: this.name, at: Date.now() });
-          });
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'dm_players' }, () => this.refreshLobbyRows())
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'dm_matches' }, ({ payload }) => this.onMatchRow(payload))
+          .subscribe();
+        await this.refreshLobbyRows();
+        this._lobbyTimer = setInterval(() => this.refreshLobbyRows(), 60000); // 3分以内の更新者のみ表示するため自rowも更新
       },
-      lobbyPlayers() {
-        if (!this.lobbyCh) return [];
-        const state = this.lobbyCh.presenceState();
-        return Object.values(state).flat().filter(p => p && p.uid !== (this.user && this.user.id));
+      async refreshLobbyRows() {
+        if (!this.sb || !this.user) return;
+        try {
+          const since = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+          await this.sb.from('dm_players').upsert({ id: this.user.id, name: this.name, updated_at: new Date().toISOString() });
+          const { data, error } = await this.sb.from('dm_players').select('id, name, updated_at').gte('updated_at', since);
+          if (error) { console.error('lobby load error:', error.message); return; }
+          this.lobbyRows = (data || []).filter(p => p.id !== this.user.id);
+          renderOnlineModal();
+        } catch (e) { console.error('refreshLobbyRows error:', e); }
       },
-      invite(p) {
-        if (!this.lobbyCh) return;
-        this.matchId = 'm_' + this.user.id.slice(0, 8) + '_' + Date.now().toString(36);
-        this.lobbyCh.send({ type: 'broadcast', event: 'invite', payload: { from: this.user.id, fromName: this.name, matchId: this.matchId, to: p.uid } });
+      lobbyPlayers() { return this.lobbyRows || []; },
+      async invite(p) {
+        if (!this.sb || !this.user) return;
+        const { data, error } = await this.sb.from('dm_matches').insert({
+          host_id: this.user.id, host_name: this.name, guest_id: p.id, guest_name: p.name,
+          host_deck: userData.deck, status: 'invited'
+        }).select().single();
+        if (error) { console.error('invite error:', error); showToast('招待の送信に失敗しました: ' + error.message, 'error'); return; }
+        this.myRole = 'host';
+        this.matchId = data.id;
+        this.remoteUserId = p.id;
+        this.remoteName = p.name;
         showToast((p.name || '相手') + ' に招待を送りました...', 'info');
       },
-      onInvite(p) {
-        if (p.to !== (this.user && this.user.id)) return;
-        openGenericModal('⚔️ 対戦招待', `<p class=\"text-xs text-slate-200\"><b>${p.fromName}</b> からオンライン対戦の招待が届きました！</p>`, [
-          { label: 'ことわる', cls: 'px-4 py-2 rounded-xl bg-slate-700 text-xs font-bold', onClick: () => { closeGenericModal(); this.lobbyCh.send({ type: 'broadcast', event: 'invite_ng', payload: { to: p.from } }); } },
-          { label: 'うけたらす！', cls: 'btn-duel px-4 py-2 rounded-xl text-xs font-bold text-white', onClick: () => { closeGenericModal(); this.acceptInvite(p); } }
+      onMatchRow(payload) {
+        if (!this.user || !payload) return;
+        const row = payload.new;
+        if (!row || !row.id) return;
+        // ゲスト: 自分宛ての招待が届く
+        if (payload.eventType === 'INSERT' && row.status === 'invited' && row.guest_id === this.user.id) {
+          this.onInvite(row);
+          return;
+        }
+        // ホスト: 招待が承認された → 両者がマッチチャンネルに入り、ホストが対戦を開始（重要: ホストもjoinMatchする）
+        if (payload.eventType === 'UPDATE' && row.status === 'active' && row.host_id === this.user.id) {
+          const legal = Array.isArray(row.guest_deck) ? row.guest_deck.filter(id => CARDS_DB[id]) : [];
+          this.remoteDeck = legal.length === 40 ? legal : null;
+          if (!this.remoteDeck) showToast('相手のデッキを読み込めなかったため、代わりのデッキで対戦します', 'warn');
+          this.remoteUserId = row.guest_id;
+          if (row.guest_name) this.remoteName = row.guest_name;
+          this.matchId = row.id;
+          closeGenericModal();
+          this.joinMatch().then(() => this.startOnlineBattle());
+          return;
+        }
+        // ホスト: 招待をことわられた
+        if (payload.eventType === 'UPDATE' && row.status === 'declined' && row.host_id === this.user.id) {
+          this.myRole = null; this.matchId = null;
+          showToast((row.guest_name || '相手') + 'は対戦をことわりました', 'warn');
+        }
+      },
+      onInvite(row) {
+        openGenericModal('⚔️ 対戦招待', `<p class=\"text-xs text-slate-200\"><b>${row.host_name}</b> からオンライン対戦の招待が届きました！</p>`, [
+          { label: 'ことわる', cls: 'px-4 py-2 rounded-xl bg-slate-700 text-xs font-bold', onClick: () => { closeGenericModal(); this.sb.from('dm_matches').update({ status: 'declined' }).eq('id', row.id); } },
+          { label: 'うけたらす！', cls: 'btn-duel px-4 py-2 rounded-xl text-xs font-bold text-white', onClick: () => { closeGenericModal(); this.acceptInvite(row); } }
         ], false);
       },
-      async acceptInvite(p) {
+      async acceptInvite(row) {
         this.myRole = 'guest';
-        this.matchId = p.matchId;
-        this.remoteUserId = p.from;
-        this.remoteName = p.fromName;
-        this.lobbyCh.send({ type: 'broadcast', event: 'invite_ok', payload: { to: p.from, from: this.user.id, fromName: this.name, deck: userData.deck, matchId: this.matchId } });
+        this.matchId = row.id;
+        this.remoteUserId = row.host_id;
+        this.remoteName = row.host_name;
+        const { error } = await this.sb.from('dm_matches').update({ guest_name: this.name, guest_deck: userData.deck, status: 'active' }).eq('id', row.id);
+        if (error) { console.error('accept error:', error); showToast('マッチ処理に失敗しました: ' + error.message, 'error'); return; }
         showToast('接続中...', 'info');
         await this.joinMatch();
-      },
-      onInviteOk(p) {
-        if (p.to !== (this.user && this.user.id)) return;
-        this.myRole = 'host';
-        this.remoteUserId = p.from;
-        this.remoteName = p.fromName;
-        this.remoteDeck = Array.isArray(p.deck) ? p.deck.filter(id => CARDS_DB[id]) : null;
-        closeGenericModal();
-        this.startOnlineBattle();
       },
 
       /* ---- マッチチャンネル ---- */
@@ -6584,6 +6618,7 @@
       },
       leaveMatch() {
         if (this.matchCh) { this.matchCh.send({ type: 'broadcast', event: 'msg', payload: { t: 'left' } }); this.sb.removeChannel(this.matchCh); }
+        if (this.sb && this.matchId && this.myRole === 'host') { try { this.sb.from('dm_matches').update({ status: 'finished' }).eq('id', this.matchId); } catch (e) {} }
         this.matchCh = null; this.inMatch = false; this.myRole = null;
         this.remoteDeck = null; this.remoteName = null; this.matchId = null;
         this.gameOverFlag = false; this.guestSel = null; this.selWaiters = {};
