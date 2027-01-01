@@ -6641,11 +6641,16 @@
         }, 300);
       },
       lobbyPlayers() { return this.lobbyRows || []; },
+      myOricaDefs(deckIds) { return (userData.oricas || []).filter(c => c && c.id && deckIds.includes(c.id)); },
+      registerCards(defs) {
+        // 相手だけが持つ自作カード（オリカ）を受け取った側の図鑑に登録（表示が消えないように）
+        (defs || []).forEach(d => { if (d && d.id && !CARDS_DB[d.id]) CARDS_DB[d.id] = d; });
+      },
       async invite(p) {
         if (!this.sb || !this.user) return;
         const { data, error } = await this.sb.from('dm_matches').insert({
           host_id: this.user.id, host_name: this.name, guest_id: p.id, guest_name: p.name,
-          host_deck: userData.deck, status: 'invited'
+          host_deck: userData.deck, host_cards: this.myOricaDefs(userData.deck), status: 'invited'
         }).select().single();
         if (error) { this.dbErr('招待作成(dm_matches INSERT)', error); return; }
         this.myRole = 'host';
@@ -6666,6 +6671,7 @@
         // ホスト: 招待が承認された → 両者がマッチチャンネルに入り、ホストが対戦を開始（Realtime+ポーリングの二重検知でも1回だけ）
         if (payload.eventType === 'UPDATE' && row.status === 'active' && row.host_id === this.user.id) {
           if (this.inMatch) return;
+          if (Array.isArray(row.guest_cards)) this.registerCards(row.guest_cards); // ゲストの自作カードを先に登録
           const legal = Array.isArray(row.guest_deck) ? row.guest_deck.filter(id => CARDS_DB[id]) : [];
           this.remoteDeck = legal.length === 40 ? legal : null;
           if (!this.remoteDeck) showToast('相手のデッキを読み込めなかったため、代わりのデッキで対戦します', 'warn');
@@ -6693,8 +6699,9 @@
         this.matchId = row.id;
         this.remoteUserId = row.host_id;
         this.remoteName = row.host_name;
-        const { error } = await this.sb.from('dm_matches').update({ guest_name: this.name, guest_deck: userData.deck, status: 'active' }).eq('id', row.id);
+        const { data: updRow, error } = await this.sb.from('dm_matches').update({ guest_name: this.name, guest_deck: userData.deck, guest_cards: this.myOricaDefs(userData.deck), status: 'active' }).eq('id', row.id).select().single();
         if (error) { this.dbErr('招待承認(dm_matches UPDATE)', error); return; }
+        if (updRow && Array.isArray(updRow.host_cards)) this.registerCards(updRow.host_cards); // ホストの自作カードを先に登録
         showToast('接続中...', 'info');
         await this.joinMatch();
       },
@@ -6821,8 +6828,9 @@
         if (!pack || !pack.player || !pack.enemy) return;
         try {
         const rev = inst => {
-          const card = CARDS_DB[inst.cid];
-          if (!card) return null;
+          // 未登録カード（オリカ等）は消さずに仮カードを表示（盾の枚数が勝手に減る問題の対策）
+          let card = CARDS_DB[inst.cid];
+          if (!card) card = { id: inst.cid, name: '？？？', civ: 'light', type: 'creature', cost: 0, power: 0, unknown: true };
           return { uid: inst.uid, cardId: inst.cid, card, tapped: inst.tapped, summoningSick: inst.ss, tempPowerDown: inst.tpd || undefined };
         };
         const revSide = s => ({
@@ -6837,6 +6845,22 @@
         const hostEnemy = revSide(pack.enemy);
         const oldOver = G ? G.over : false;
         const prevActive = G ? G.active : null;
+        // 状態差分からゲスト側でも演出を再生（アニメーションがない問題の対策）
+        if (G && !G.over && !oldOver) {
+          try {
+            const oldP = G.player, oldE = G.enemy;
+            const newSelf = pack.enemy, newOpp = pack.player; // ゲスト視点: 自分=ホストのenemy
+            const brokenSelf = oldP.shields.length - newSelf.shields.length;
+            const brokenOpp = oldE.shields.length - newOpp.shields.length;
+            if (brokenSelf > 0 || brokenOpp > 0) {
+              SoundFX.shieldBreak();
+              showToast(brokenOpp > 0 ? `⚔️ 相手のシールドを${Math.max(brokenOpp, 1)}枚ブレイク！` : '🛡️ 自分のシールドがブレイクされた！', 'warn');
+            }
+            if (newSelf.hand.length > oldP.hand.length) { SoundFX.draw(); }
+            const newOppCreatures = newOpp.battle.filter(b => !oldE.battle.some(x => x.uid === b.uid));
+            if (newOppCreatures.length) { SoundFX.effect(); showToast(`相手は「${newOppCreatures[0].card.name}」を出した`, 'info'); }
+          } catch (e2) { console.error('diff anim error:', e2); }
+        }
         G = {
           turn: pack.turn, active: flippedActive, over: pack.over,
           firstMove: pack.first || 'player',
