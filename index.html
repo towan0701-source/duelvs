@@ -6648,11 +6648,21 @@
       },
       async invite(p) {
         if (!this.sb || !this.user) return;
-        const { data, error } = await this.sb.from('dm_matches').insert({
+        let data = null;
+        // まず自作カード定義つきで試し、列が未作成（PGRST204）なら列を外して再試行
+        let res = await this.sb.from('dm_matches').insert({
           host_id: this.user.id, host_name: this.name, guest_id: p.id, guest_name: p.name,
           host_deck: userData.deck, host_cards: this.myOricaDefs(userData.deck), status: 'invited'
         }).select().single();
-        if (error) { this.dbErr('招待作成(dm_matches INSERT)', error); return; }
+        if (res.error && res.error.code === 'PGRST204') {
+          res = await this.sb.from('dm_matches').insert({
+            host_id: this.user.id, host_name: this.name, guest_id: p.id, guest_name: p.name,
+            host_deck: userData.deck, status: 'invited'
+          }).select().single();
+          if (!res.error) showToast('※自作カードの受け渡しは無効です（SQLの host_cards/guest_cards 列追加を実行すると有効になります）', 'warn');
+        }
+        if (res.error) { this.dbErr('招待作成(dm_matches INSERT)', res.error); return; }
+        data = res.data;
         this.myRole = 'host';
         this.matchId = data.id;
         this.remoteUserId = p.id;
@@ -6699,8 +6709,12 @@
         this.matchId = row.id;
         this.remoteUserId = row.host_id;
         this.remoteName = row.host_name;
-        const { data: updRow, error } = await this.sb.from('dm_matches').update({ guest_name: this.name, guest_deck: userData.deck, guest_cards: this.myOricaDefs(userData.deck), status: 'active' }).eq('id', row.id).select().single();
-        if (error) { this.dbErr('招待承認(dm_matches UPDATE)', error); return; }
+        let upd = await this.sb.from('dm_matches').update({ guest_name: this.name, guest_deck: userData.deck, guest_cards: this.myOricaDefs(userData.deck), status: 'active' }).eq('id', row.id).select().single();
+        if (upd.error && upd.error.code === 'PGRST204') {
+          upd = await this.sb.from('dm_matches').update({ guest_name: this.name, guest_deck: userData.deck, status: 'active' }).eq('id', row.id).select().single();
+        }
+        if (upd.error) { this.dbErr('招待承認(dm_matches UPDATE)', upd.error); return; }
+        const updRow = upd.data;
         if (updRow && Array.isArray(updRow.host_cards)) this.registerCards(updRow.host_cards); // ホストの自作カードを先に登録
         showToast('接続中...', 'info');
         await this.joinMatch();
