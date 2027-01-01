@@ -6831,12 +6831,14 @@
           manaChargedThisTurn: s.mc, playedThisTurn: s.pl, attackedThisTurn: s.at
         });
         // ホスト視点の player/enemy を、ゲスト視点へ入れ替え（pack自体が盤面データ）
+        // ※active（誰のターンか）も入れ替える：ホストの'player'はゲストにとって'enemy'
+        const flippedActive = pack.active === 'player' ? 'enemy' : 'player';
         const hostPlayer = revSide(pack.player);
         const hostEnemy = revSide(pack.enemy);
         const oldOver = G ? G.over : false;
         const prevActive = G ? G.active : null;
         G = {
-          turn: pack.turn, active: pack.active, over: pack.over,
+          turn: pack.turn, active: flippedActive, over: pack.over,
           firstMove: pack.first || 'player',
           iAmFirst: pack.first ? (pack.first === 'enemy') : !!pack.iFirst, // ゲスト視点：ホストのenemy＝自分
           extraTurnPending: null, extraTurnForfeit: null,
