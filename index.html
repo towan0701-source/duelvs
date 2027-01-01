@@ -6460,6 +6460,9 @@
       pendingState: null,
       guestSel: null,        // ゲスト側の対象選択要求
       lobbyRows: [],         // ロビーのプレイヤー一覧（dm_playersテーブルから取得）
+      lastEventId: 0,        // dm_eventsポーリング用の読み取り済みID
+      _pollTimer: null, _pollBusy: false,
+      seenInvites: {},       // ポーリングで検知済みの招待（再表示防止）
       selWaiters: {},        // ホスト側: 選択ID → resolve
       selSeq: 0,
       blockWaiter: null,
@@ -6492,6 +6495,13 @@
           out.push('③ dm_matches 読み取り: ' + (r2.error ? '❌ ' + r2.error.message + ' (' + (r2.error.code || r2.error.status) + ')' : 'OK'));
           const r3 = await this.sb.from('dm_players').upsert({ id: this.user.id, name: this.name, updated_at: new Date().toISOString() }).select();
           out.push('④ dm_players 書き込み: ' + (r3.error ? '❌ ' + r3.error.message + ' (' + (r3.error.code || r3.error.status) + ')' : 'OK'));
+          const r4 = await this.sb.from('dm_events').insert({ match_id: '00000000-0000-0000-0000-000000000000', payload: { ev: 'test' } });
+          const evtErr = r4.error ? r4.error : null;
+          if (evtErr && (String(evtErr.message).indexOf('dm_events') === -1 && String(evtErr.message).indexOf('foreign key') === -1 && String(evtErr.message).indexOf('violates') === -1)) {
+            out.push('⑤ dm_events 書き込み: ❌ ' + evtErr.message + ' (' + (evtErr.code || evtErr.status) + ') → 新しいSQL(dm_events作成)を実行してください');
+          } else {
+            out.push('⑤ dm_events 書き込み: ' + (evtErr ? 'テーブル未作成 → 新しいSQLを実行してください' : 'OK'));
+          }
           out.push('※ Supabase管理画面の Table Editor で dm_players に自分の行が増えていれば④は成功です');
         } catch (e) { out.push('例外: ' + e.message); }
         this.showTestResult(out);
@@ -6567,6 +6577,43 @@
         await this.refreshLobbyRows();
         // 心拍：45秒ごとに自分の行だけ更新（通知を受けた他クライアントは取得のみ）
         this._hbTimer = setInterval(() => this.heartbeat(), 45000);
+        // Realtimeが効かない環境向けの二重化：2.5秒ごとにDBを直接見に行く
+        if (this._pollTimer) clearInterval(this._pollTimer);
+        this._pollTimer = setInterval(() => this.pollDb(), 2500);
+      },
+      // Realtime代替ポーリング：招待・承認・盤面イベントをすべてDBから直接取得
+      async pollDb() {
+        if (!this.sb || !this.user || this._pollBusy) return;
+        this._pollBusy = true;
+        try {
+          // ① マッチ中: dm_eventsの新着を古い順に処理
+          if (this.inMatch && this.matchId) {
+            const { data, error } = await this.sb.from('dm_events').select('id, payload').gt('id', this.lastEventId).order('id', { ascending: true }).limit(50);
+            if (!error && data && data.length) {
+              data.forEach(row => { if (row.id > this.lastEventId) this.lastEventId = row.id; });
+              data.forEach(row => { try { this.onMsg(row.payload); } catch (e) { console.error('poll onMsg error:', e); } });
+            }
+          }
+          // ② ロビー: 自分宛ての新着招待（Realtimeで検知できなかった場合の保険）
+          if (!this.inMatch) {
+            const { data: rows } = await this.sb.from('dm_matches').select('*').eq('guest_id', this.user.id).eq('status', 'invited').order('created_at', { ascending: false }).limit(5);
+            (rows || []).forEach(row => {
+              if (this.seenInvites[row.id]) return;
+              this.seenInvites[row.id] = true;
+              this.myRole = 'guest'; this.matchId = row.id; this.remoteUserId = row.host_id; this.remoteName = row.host_name;
+              this.onInvite(row);
+            });
+            // ホスト側: 招待が承認されたかを直接確認
+            if (this.myRole === 'host' && this.matchId) {
+              const { data: act } = await this.sb.from('dm_matches').select('*').eq('id', this.matchId).maybeSingle();
+              if (act && act.status === 'active' && this._seenActive !== act.id) {
+                this._seenActive = act.id;
+                this.onMatchRow({ eventType: 'UPDATE', new: act });
+              }
+            }
+          }
+        } catch (e) { console.error('pollDb error:', e); }
+        finally { this._pollBusy = false; }
       },
       async heartbeat() {
         if (!this.sb || !this.user || !this.lobbyCh) return;
@@ -6649,6 +6696,13 @@
       async joinMatch() {
         this.inMatch = true;
         this.gameOverFlag = false;
+        // ポーリング開始位置：既存イベントより後だけ取得
+        try {
+          const { data: last } = await this.sb.from('dm_events').select('id').order('id', { ascending: false }).limit(1);
+          this.lastEventId = (last && last.length) ? last[0].id : 0;
+        } catch (e) { this.lastEventId = 0; }
+        this._evtWarned = false;
+        if (!this._pollTimer) this._pollTimer = setInterval(() => this.pollDb(), 2500);
         this.matchCh = this.sb.channel('dm-match-' + this.matchId);
         this.matchCh.on('broadcast', { event: 'msg' }, ({ payload }) => this.onMsg(payload));
         await new Promise(res => this.matchCh.subscribe(res));
@@ -6667,7 +6721,10 @@
       },
       leaveMatch() {
         if (this.matchCh) { this.matchCh.send({ type: 'broadcast', event: 'msg', payload: { t: 'left' } }); this.sb.removeChannel(this.matchCh); }
-        if (this.sb && this.matchId && this.myRole === 'host') { try { this.sb.from('dm_matches').update({ status: 'finished' }).eq('id', this.matchId); } catch (e) {} }
+        if (this.sb && this.matchId) {
+          if (this.myRole === 'host') { try { this.sb.from('dm_matches').update({ status: 'finished' }).eq('id', this.matchId); } catch (e) {} }
+          try { this.sb.from('dm_events').delete().eq('match_id', this.matchId); } catch (e) {}
+        }
         this.matchCh = null; this.inMatch = false; this.myRole = null;
         this.remoteDeck = null; this.remoteName = null; this.matchId = null;
         this.gameOverFlag = false; this.guestSel = null; this.selWaiters = {};
@@ -6675,10 +6732,23 @@
 
       /* ---- 送受信 ---- */
       send(event, payload) {
-        if (this.matchCh) this.matchCh.send({ type: 'broadcast', event: 'msg', payload: Object.assign({ ev: event }, payload) });
+        const msg = Object.assign({ ev: event, _id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7) }, payload);
+        if (this.matchCh) this.matchCh.send({ type: 'broadcast', event: 'msg', payload: msg });
+        // Realtimeが効かない環境向けにDBにも記録（ポーリング側で拾われる）
+        if (this.sb && this.inMatch && this.matchId) {
+          this.sb.from('dm_events').insert({ match_id: this.matchId, payload: msg }).then(({ error }) => {
+            if (error && !this._evtWarned) { this._evtWarned = true; this.dbErr('イベント送信(dm_events INSERT)', error); }
+          });
+        }
       },
       onMsg(m) {
         if (!m) return;
+        if (m._id) {
+          if (!this._seenMsgs) this._seenMsgs = new Set();
+          if (this._seenMsgs.has(m._id)) return; // 二重経路（Realtime+ポーリング）の重複排除
+          this._seenMsgs.add(m._id);
+          if (this._seenMsgs.size > 500) this._seenMsgs = new Set([...this._seenMsgs].slice(-300));
+        }
         const t = m.ev || m.t;
         if (!t) return;
         switch (t) {
