@@ -3719,6 +3719,10 @@
         }
       };
 
+      // 先攻/後攻をランダムに決定（オンライン時のみ。CPU戦は従来通りプレイヤー先攻）
+      G.firstMove = Net.inMatch ? (Math.random() < 0.5 ? 'player' : 'enemy') : 'player';
+      G.iAmFirst = (G.firstMove === 'player');
+
       // デュエマ初期セットアップ：シールド5枚＋初期手札5枚
       for (let i = 0; i < 5; i++) {
         G.player.shields.push(G.player.deck.pop());
@@ -3736,7 +3740,8 @@
       cancelHandDrag();
       hideBattleCardInfo();
       renderBattle();
-      beginTurn('player');
+      beginTurn(G.firstMove || 'player');
+      if (Net.inMatch) showToast(G.iAmFirst ? '🎲 あなたは先攻です！' : '🎲 あなたは後攻です', 'info');
     }
 
     // 使用可能マナ（アンタップマナ枚数）
@@ -3874,7 +3879,7 @@
         await showTurnBanner(side === 'player' ? 'YOUR TURN' : `${G.enemyName} TURN`, `TURN ${G.turn}`, side === 'player');
 
         // ドローフェイズ（先攻1ターン目はドロー無しが本家ルール）
-        if (!(G.turn === 1 && side === 'player')) {
+        if (!(G.turn === 1 && side === (G.firstMove || 'player'))) {
           await drawCards(side, 1);
         }
         if (G.over) return;
@@ -6309,7 +6314,7 @@
         chargeBadge.className = 'mt-1 text-[9px] sm:text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-400';
       }
 
-      document.getElementById('turn-indicator').textContent = G.active === 'player' ? `YOUR TURN (${G.turn})` : `CPU TURN (${G.turn})`;
+      document.getElementById('turn-indicator').textContent = G.active === 'player' ? `YOUR TURN (${G.turn})・${G.iAmFirst ? '先攻' : '後攻'}` : `${G.enemyName} TURN (${G.turn})・${G.iAmFirst ? '後攻' : '先攻'}`;
       document.getElementById('phase-indicator').textContent = targetSelectResolve ? '対象を選択中...' : (G.active === 'player' ? ((G.player.attackedThisTurn || G.player.playedThisTurn) ? '攻撃・召喚後：チャージ不可' : 'メイン＆アタック') : '相手思考中');
 
       const endBtn = document.getElementById('btn-end-turn');
@@ -6735,6 +6740,7 @@
         this.leaveMatch();
       },
       leaveMatch() {
+        this._firstAnnounced = false;
         if (this.matchCh) { this.matchCh.send({ type: 'broadcast', event: 'msg', payload: { t: 'left', _id: 'l' + Date.now().toString(36) } }); this.sb.removeChannel(this.matchCh); }
         if (this.sb && this.matchId) {
           if (this.myRole === 'host') { try { this.sb.from('dm_matches').update({ status: 'finished' }).eq('id', this.matchId); } catch (e) {} }
@@ -6809,7 +6815,7 @@
           battle: s.battle.map(convInst), mana: s.mana.map(convInst), grave: s.grave.map(convInst),
           mc: s.manaChargedThisTurn, pl: s.playedThisTurn, at: s.attackedThisTurn
         });
-        return { g: { turn: G.turn, active: G.active, over: G.over, player: convSide(G.player), enemy: convSide(G.enemy) }, meta: { from: this.user && this.user.id } };
+        return { g: { turn: G.turn, active: G.active, over: G.over, first: G.firstMove, iFirst: G.iAmFirst, player: convSide(G.player), enemy: convSide(G.enemy) }, meta: { from: this.user && this.user.id } };
       },
       applySnapshot(pack, meta) {
         if (!pack || !pack.player || !pack.enemy) return;
@@ -6828,8 +6834,11 @@
         const hostPlayer = revSide(pack.player);
         const hostEnemy = revSide(pack.enemy);
         const oldOver = G ? G.over : false;
+        const prevActive = G ? G.active : null;
         G = {
           turn: pack.turn, active: pack.active, over: pack.over,
+          firstMove: pack.first || 'player',
+          iAmFirst: pack.first ? (pack.first === 'enemy') : !!pack.iFirst, // ゲスト視点：ホストのenemy＝自分
           extraTurnPending: null, extraTurnForfeit: null,
           difficulty: selectedDifficulty, reward: 0,
           enemyName: this.remoteName || '対戦相手',
@@ -6837,6 +6846,14 @@
           enemy: hostPlayer    // ホストのplayer = 相手
         };
         document.getElementById('enemy-name').textContent = G.enemyName;
+        // ターン開始バナー（ゲスト側にも表示されるように）
+        if (!G.over && prevActive !== G.active) {
+          showTurnBanner(G.active === 'player' ? 'YOUR TURN' : `${G.enemyName} TURN`, `TURN ${G.turn}`, G.active === 'player');
+          if (!this._firstAnnounced) {
+            this._firstAnnounced = true;
+            showToast(G.iAmFirst ? '🎲 あなたは先攻です！' : '🎲 あなたは後攻です', 'info');
+          }
+        }
         if (G.over && !oldOver && !this.gameOverFlag) {
           this.gameOverFlag = true;
           openGenericModal('⚔️ 対戦終了', '<p class=\"text-xs text-slate-200 text-center py-2\">勝敗が決しました。ホームへ戻ります。</p>', [{ label: 'ホームへ', cls: 'px-4 py-2 rounded-xl bg-slate-700 text-xs font-bold text-white', onClick: () => { closeGenericModal(); openScreen('home'); } }], false);
