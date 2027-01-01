@@ -6864,10 +6864,19 @@
         const hostEnemy = revSide(pack.enemy);
         const oldOver = G ? G.over : false;
         const prevActive = G ? G.active : null;
-        // 手札が増えたらドロー音（シールド・召喚・攻撃の演出は anim イベントで再生）
+        // 演出フォールバック：animイベントが届かない環境でも、状態差分から最低限の音・表示を出す
         if (G && !G.over && !oldOver) {
           try {
-            if (pack.enemy.hand.length > G.player.hand.length) { SoundFX.draw(); }
+            const now2 = Date.now();
+            this._lastAnim = this._lastAnim || {};
+            const recent = k => this._lastAnim[k] && (now2 - this._lastAnim[k] < 4000); // animイベントで既に再生した物はスキップ
+            const brokenSelf = G.player.shields.length - pack.enemy.shields.length;
+            const brokenOpp = G.enemy.shields.length - pack.player.shields.length;
+            if (brokenSelf > 0 && !recent('shield_break')) { SoundFX.shieldBreak(); showToast('🛡️ 自分のシールドがブレイクされた！', 'warn'); }
+            else if (brokenOpp > 0 && !recent('shield_break')) { SoundFX.shieldBreak(); showToast('⚔️ 相手のシールドをブレイク！', 'warn'); }
+            if (pack.enemy.hand.length > G.player.hand.length && !recent('play')) { SoundFX.draw(); }
+            const newOppC = pack.player.battle.filter(b => !G.enemy.battle.some(x => x.uid === b.uid));
+            if (newOppC.length && !recent('play')) { SoundFX.effect(); showToast(`相手は「${newOppC[0].card.name}」を出した`, 'info'); }
           } catch (e2) { console.error('diff anim error:', e2); }
         }
         G = {
@@ -6953,12 +6962,14 @@
       showAnim(m) {
         // ゲスト側でホストと同じ演出を見せる（音+表示+S・トリガーはモーダル）
         try {
+          this._lastAnim = this._lastAnim || {};
+          this._lastAnim[m.k] = Date.now(); // 差分フォールバックとの重複再生を防ぐ
           if (m.k === 'attack') { SoundFX.attack(); showToast(`⚔️ 相手「${m.name}」が攻撃！`, 'warn'); }
           else if (m.k === 'shield_break') { SoundFX.shieldBreak(); showToast(`🛡️ 自分のシールドが${m.n}枚ブレイク！`, 'warn'); }
           else if (m.k === 'play') { SoundFX.effect(); showToast(m.type === 'spell' ? `✨ 相手は「${m.name}」を詠唱！` : `相手は「${m.name}」を召喚`, 'info'); }
           else if (m.k === 'cutin') {
             openGenericModal('⚡ S・トリガー！', `<p class=\"text-xs text-slate-200 text-center py-2\">「${m.name}」が発動！</p>`, [{ label: 'OK', onClick: closeGenericModal }], false);
-            setTimeout(() => { try { closeGenericModal(); } catch (e) {} }, 1500);
+            setTimeout(() => { try { const t2 = document.getElementById('modal-title'); if (t2 && String(t2.textContent).indexOf('S・トリガー') !== -1) closeGenericModal(); } catch (e) {} }, 1500);
           }
         } catch (e) { console.error('showAnim error:', e); }
       },
@@ -6977,6 +6988,9 @@
     async function renderOnlineModal() {
       const body = document.getElementById('modal-body');
       if (!body) return;
+      // オンライン対戦モーダルが実際に開いている時だけ描画（他のモーダル：S・トリガー・ブロック等を上書きしない）
+      const modalTitleEl = document.getElementById('modal-title');
+      if (!modalTitleEl || String(modalTitleEl.textContent).indexOf('オンライン対戦') === -1) return;
       if (!Net.isConfigured()) {
         body.innerHTML = `
           <div class=\"flex flex-col gap-3 py-2 text-xs text-slate-200\">
