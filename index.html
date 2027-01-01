@@ -3887,7 +3887,7 @@
           }
         }
 
-        if (side === 'enemy' && !Net.isGuest()) {
+        if (side === 'enemy' && !Net.inMatch) {
           shouldRunAI = true;
         } else {
           setHint('手札をマナ円へドラッグでチャージ／場へドラッグで召喚・詠唱！クリーチャーを引っ張ってアタック！');
@@ -5944,6 +5944,7 @@
     }
 
     async function runEnemyAI() {
+      if (Net.inMatch) return; // オンライン対戦中はCPU AIを絶対に動かさない
       if (!G || G.over) return;
       lockBusy();
       let handBackToPlayer = false;
@@ -6719,11 +6720,25 @@
           setTimeout(() => { if (this.isHost()) this.send('hello', { name: this.name }); }, 800);
         }
       },
+      handleOpponentLeft() {
+        // 対戦中に相手が退出したら、AIに引き継がず対戦を終了させる
+        if (G && !G.over) {
+          G.over = true;
+          targetSelectResolve = null;
+          resetBusy();
+          openGenericModal('👋 相手が退出しました', '<p class=\"text-xs text-slate-200 text-center py-2\">対戦を終了します。ホームへ戻ります。</p>', [{ label: 'ホームへ', cls: 'px-4 py-2 rounded-xl bg-slate-700 text-xs font-bold text-white', onClick: () => { closeGenericModal(); openScreen('home'); } }], false);
+        } else {
+          showToast('相手が退出しました', 'warn');
+        }
+        this.leaveMatch();
+      },
       leaveMatch() {
-        if (this.matchCh) { this.matchCh.send({ type: 'broadcast', event: 'msg', payload: { t: 'left' } }); this.sb.removeChannel(this.matchCh); }
+        if (this.matchCh) { this.matchCh.send({ type: 'broadcast', event: 'msg', payload: { t: 'left', _id: 'l' + Date.now().toString(36) } }); this.sb.removeChannel(this.matchCh); }
         if (this.sb && this.matchId) {
           if (this.myRole === 'host') { try { this.sb.from('dm_matches').update({ status: 'finished' }).eq('id', this.matchId); } catch (e) {} }
-          try { this.sb.from('dm_events').delete().eq('match_id', this.matchId); } catch (e) {}
+          const delMatchId = this.matchId;
+          // 相手のポーリングが最後のメッセージを読み切る前に消さないよう、遅延させて削除
+          setTimeout(() => { try { this.sb.from('dm_events').delete().eq('match_id', delMatchId); } catch (e) {} }, 6000);
         }
         this.matchCh = null; this.inMatch = false; this.myRole = null;
         this.remoteDeck = null; this.remoteName = null; this.matchId = null;
@@ -6764,7 +6779,7 @@
           case 'st_res': if (this.isHost() && this.stWaiter) { this.stWaiter(!!m.use); this.stWaiter = null; } break;
           case 'game_over': if (this.isGuest()) { this.gameOverFlag = true; if (G) { G.over = true; } openGenericModal(m.won ? '🏆 VICTORY!!' : '💀 DEFEAT...', `<p class=\"text-xs text-slate-200 text-center py-2\">${m.reason || ''}</p>`, [{ label: 'ホームへ', cls: 'px-4 py-2 rounded-xl bg-slate-700 text-xs font-bold text-white', onClick: () => { closeGenericModal(); openScreen('home'); } }], false); } break;
           case 'rematch_req': if (this.isHost()) { showToast('相手が再戦を希望しています', 'info'); this.startOnlineBattle(); } break;
-          case 'left': showToast('相手が退出しました', 'warn'); this.leaveMatch(); break;
+          case 'left': this.handleOpponentLeft(); break;
         }
       },
       handleGuestAct(m) {
