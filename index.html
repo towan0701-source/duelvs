@@ -6469,6 +6469,36 @@
         return SUPABASE_CONFIG.url.indexOf('YOUR-PROJECT-REF') === -1 && SUPABASE_CONFIG.anonKey.indexOf('YOUR_SUPABASE_ANON_KEY') === -1;
       },
       isHost() { return this.inMatch && this.myRole === 'host'; },
+      dbErr(ctx, error) {
+        if (!error) return false;
+        console.error(`[Net] ${ctx} error:`, error);
+        const msg = (error && (error.message || error.details)) || 'Unknown error';
+        showToast(`❌ ${ctx}: ${msg}${error.code ? ' (' + error.code + ')' : ''}`, 'error');
+        if (error.status === 403 || String(msg).indexOf('row-level security') !== -1 || String(msg).indexOf('permission') !== -1) {
+          showToast('→ RLSポリシー/権限の適用漏れか、ログイン切れの可能性。「🔍 接続テスト」を実行してください', 'warn');
+        }
+        return true;
+      },
+      async selfTest() {
+        const out = [];
+        try {
+          if (!this.sb) this.init();
+          const { data: s } = await this.sb.auth.getSession();
+          out.push('① ログイン状態: ' + (s && s.session ? 'OK（' + this.displayName(s.session.user) + '）' : '❌ 未ログイン → 先にDiscordログイン'));
+          if (!s || !s.session) { this.showTestResult(out); return; }
+          const r1 = await this.sb.from('dm_players').select('id').limit(1);
+          out.push('② dm_players 読み取り: ' + (r1.error ? '❌ ' + r1.error.message + ' (' + (r1.error.code || r1.error.status) + ')' : 'OK'));
+          const r2 = await this.sb.from('dm_matches').select('id').limit(1);
+          out.push('③ dm_matches 読み取り: ' + (r2.error ? '❌ ' + r2.error.message + ' (' + (r2.error.code || r2.error.status) + ')' : 'OK'));
+          const r3 = await this.sb.from('dm_players').upsert({ id: this.user.id, name: this.name, updated_at: new Date().toISOString() }).select();
+          out.push('④ dm_players 書き込み: ' + (r3.error ? '❌ ' + r3.error.message + ' (' + (r3.error.code || r3.error.status) + ')' : 'OK'));
+          out.push('※ Supabase管理画面の Table Editor で dm_players に自分の行が増えていれば④は成功です');
+        } catch (e) { out.push('例外: ' + e.message); }
+        this.showTestResult(out);
+      },
+      showTestResult(out) {
+        openGenericModal('🔍 接続テスト結果', `<pre class=\"text-[11px] text-slate-100 whitespace-pre-wrap leading-relaxed\">${out.join('\n')}</pre>`, [{ label: '閉じる', onClick: closeGenericModal }]);
+      },
       isGuest() { return this.inMatch && this.myRole === 'guest'; },
 
       async init() {
@@ -6483,6 +6513,13 @@
           this.user = data.session.user;
           this.name = this.displayName(this.user);
           try { await this.sb.realtime.setAuth(); } catch (e) {}
+          if (!this._authHooked) {
+            this._authHooked = true;
+            this.sb.auth.onAuthStateChange((event, session) => {
+              if (session) { this.user = session.user; this.name = this.displayName(this.user); }
+              try { this.sb.realtime.setAuth(session ? session.access_token : null); } catch (e2) {}
+            });
+          }
           return true;
         }
         return false;
@@ -6533,7 +6570,7 @@
           const since = new Date(Date.now() - 3 * 60 * 1000).toISOString();
           await this.sb.from('dm_players').upsert({ id: this.user.id, name: this.name, updated_at: new Date().toISOString() });
           const { data, error } = await this.sb.from('dm_players').select('id, name, updated_at').gte('updated_at', since);
-          if (error) { console.error('lobby load error:', error.message); return; }
+          if (error) { this.dbErr('ロビー読み込み', error); return; }
           this.lobbyRows = (data || []).filter(p => p.id !== this.user.id);
           renderOnlineModal();
         } catch (e) { console.error('refreshLobbyRows error:', e); }
@@ -6545,7 +6582,7 @@
           host_id: this.user.id, host_name: this.name, guest_id: p.id, guest_name: p.name,
           host_deck: userData.deck, status: 'invited'
         }).select().single();
-        if (error) { console.error('invite error:', error); showToast('招待の送信に失敗しました: ' + error.message, 'error'); return; }
+        if (error) { this.dbErr('招待作成(dm_matches INSERT)', error); return; }
         this.myRole = 'host';
         this.matchId = data.id;
         this.remoteUserId = p.id;
@@ -6591,7 +6628,7 @@
         this.remoteUserId = row.host_id;
         this.remoteName = row.host_name;
         const { error } = await this.sb.from('dm_matches').update({ guest_name: this.name, guest_deck: userData.deck, status: 'active' }).eq('id', row.id);
-        if (error) { console.error('accept error:', error); showToast('マッチ処理に失敗しました: ' + error.message, 'error'); return; }
+        if (error) { this.dbErr('招待承認(dm_matches UPDATE)', error); return; }
         showToast('接続中...', 'info');
         await this.joinMatch();
       },
@@ -6809,6 +6846,7 @@
         <div class=\"flex flex-col gap-3 py-2\">
           <div class=\"flex items-center justify-between px-1\">
             <span class=\"text-xs font-bold text-emerald-300\">✅ ${Net.name} としてログイン中</span>
+            <button onclick=\"Net.selfTest()\" class=\"text-[11px] text-amber-300 underline\">🔍 接続テスト</button>
             <button onclick=\"Net.logout()\" class=\"text-[11px] text-slate-400 underline\">ログアウト</button>
           </div>
           <div class=\"flex flex-col gap-2\">${rows}</div>
