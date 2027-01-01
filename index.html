@@ -4697,6 +4697,7 @@
           payManaCost(side, inst.card);
           st.hand.splice(idx, 1);
           st.playedThisTurn = true; // 召喚・詠唱後はこのターンのマナチャージを禁止
+          if (Net.isHost()) Net.send('anim', { k: 'play', name: inst.card.name, type: inst.card.type });
         }
 
         showBattleCardInfo(inst.card);
@@ -5701,6 +5702,7 @@
       if (st.shields.length === 0 || breakCount <= 0) return;
 
       const count = Math.min(breakCount, st.shields.length);
+      if (Net.isHost()) Net.send('anim', { k: 'shield_break', n: count });
       const startIdx = Math.max(0, Math.min(targetIndex, st.shields.length - count));
       const zoneId = defenderSide === 'enemy' ? 'enemy-shield-zone' : 'player-shield-zone';
       const shieldEls = document.querySelectorAll(`#${zoneId} .shield-item`);
@@ -5749,6 +5751,7 @@
         }
 
         if (triggered) {
+          if (Net.isHost()) Net.send('anim', { k: 'cutin', name: card.name });
           await playShieldTriggerCutin(defenderSide, card);
           await playCardFromHand(defenderSide, sh.uid, true, sh);
         } else {
@@ -5795,6 +5798,7 @@
         G[attackerSide].attackedThisTurn = true;
         // タップ＆攻撃宣言演出
         attacker.tapped = true;
+        if (Net.isHost()) Net.send('anim', { k: 'attack', name: attacker.card.name });
         SoundFX.attack();
         renderBattle();
         await showCenterShowcase(attacker.card, `⚔️ ATTACK! (${getBattlePower(attackerSide, attacker)})`, 520);
@@ -6806,6 +6810,7 @@
           case 'block_res': if (this.isHost() && this.blockWaiter) { this.blockWaiter(m.uid || null); this.blockWaiter = null; } break;
           case 'st_req': if (this.isGuest()) this.handleStReq(m); break;
           case 'st_res': if (this.isHost() && this.stWaiter) { this.stWaiter(!!m.use); this.stWaiter = null; } break;
+          case 'anim': if (this.isGuest()) this.showAnim(m); break;
           case 'game_over': if (this.isGuest()) { this.gameOverFlag = true; if (G) { G.over = true; } openGenericModal(m.won ? '🏆 VICTORY!!' : '💀 DEFEAT...', `<p class=\"text-xs text-slate-200 text-center py-2\">${m.reason || ''}</p>`, [{ label: 'ホームへ', cls: 'px-4 py-2 rounded-xl bg-slate-700 text-xs font-bold text-white', onClick: () => { closeGenericModal(); openScreen('home'); } }], false); } break;
           case 'rematch_req': if (this.isHost()) { showToast('相手が再戦を希望しています', 'info'); this.startOnlineBattle(); } break;
           case 'left': this.handleOpponentLeft(); break;
@@ -6859,20 +6864,10 @@
         const hostEnemy = revSide(pack.enemy);
         const oldOver = G ? G.over : false;
         const prevActive = G ? G.active : null;
-        // 状態差分からゲスト側でも演出を再生（アニメーションがない問題の対策）
+        // 手札が増えたらドロー音（シールド・召喚・攻撃の演出は anim イベントで再生）
         if (G && !G.over && !oldOver) {
           try {
-            const oldP = G.player, oldE = G.enemy;
-            const newSelf = pack.enemy, newOpp = pack.player; // ゲスト視点: 自分=ホストのenemy
-            const brokenSelf = oldP.shields.length - newSelf.shields.length;
-            const brokenOpp = oldE.shields.length - newOpp.shields.length;
-            if (brokenSelf > 0 || brokenOpp > 0) {
-              SoundFX.shieldBreak();
-              showToast(brokenOpp > 0 ? `⚔️ 相手のシールドを${Math.max(brokenOpp, 1)}枚ブレイク！` : '🛡️ 自分のシールドがブレイクされた！', 'warn');
-            }
-            if (newSelf.hand.length > oldP.hand.length) { SoundFX.draw(); }
-            const newOppCreatures = newOpp.battle.filter(b => !oldE.battle.some(x => x.uid === b.uid));
-            if (newOppCreatures.length) { SoundFX.effect(); showToast(`相手は「${newOppCreatures[0].card.name}」を出した`, 'info'); }
+            if (pack.enemy.hand.length > G.player.hand.length) { SoundFX.draw(); }
           } catch (e2) { console.error('diff anim error:', e2); }
         }
         G = {
@@ -6955,6 +6950,18 @@
         askPlayerUseST(card).then(use => this.send('st_res', { use }));
       },
 
+      showAnim(m) {
+        // ゲスト側でホストと同じ演出を見せる（音+表示+S・トリガーはモーダル）
+        try {
+          if (m.k === 'attack') { SoundFX.attack(); showToast(`⚔️ 相手「${m.name}」が攻撃！`, 'warn'); }
+          else if (m.k === 'shield_break') { SoundFX.shieldBreak(); showToast(`🛡️ 自分のシールドが${m.n}枚ブレイク！`, 'warn'); }
+          else if (m.k === 'play') { SoundFX.effect(); showToast(m.type === 'spell' ? `✨ 相手は「${m.name}」を詠唱！` : `相手は「${m.name}」を召喚`, 'info'); }
+          else if (m.k === 'cutin') {
+            openGenericModal('⚡ S・トリガー！', `<p class=\"text-xs text-slate-200 text-center py-2\">「${m.name}」が発動！</p>`, [{ label: 'OK', onClick: closeGenericModal }], false);
+            setTimeout(() => { try { closeGenericModal(); } catch (e) {} }, 1500);
+          }
+        } catch (e) { console.error('showAnim error:', e); }
+      },
       requestRematch() {
         if (this.isHost()) this.startOnlineBattle();
         else this.send('rematch_req', {});
