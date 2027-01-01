@@ -6658,8 +6658,9 @@
           this.onInvite(row);
           return;
         }
-        // ホスト: 招待が承認された → 両者がマッチチャンネルに入り、ホストが対戦を開始（重要: ホストもjoinMatchする）
+        // ホスト: 招待が承認された → 両者がマッチチャンネルに入り、ホストが対戦を開始（Realtime+ポーリングの二重検知でも1回だけ）
         if (payload.eventType === 'UPDATE' && row.status === 'active' && row.host_id === this.user.id) {
+          if (this.inMatch) return;
           const legal = Array.isArray(row.guest_deck) ? row.guest_deck.filter(id => CARDS_DB[id]) : [];
           this.remoteDeck = legal.length === 40 ? legal : null;
           if (!this.remoteDeck) showToast('相手のデッキを読み込めなかったため、代わりのデッキで対戦します', 'warn');
@@ -6695,6 +6696,7 @@
 
       /* ---- マッチチャンネル ---- */
       async joinMatch() {
+        if (this.inMatch) return; // 二重参加防止（Realtime経由とポーリング経由の同時発火対策）
         this.inMatch = true;
         this.gameOverFlag = false;
         // ポーリング開始位置：既存イベントより後だけ取得
@@ -6810,7 +6812,8 @@
         return { g: { turn: G.turn, active: G.active, over: G.over, player: convSide(G.player), enemy: convSide(G.enemy) }, meta: { from: this.user && this.user.id } };
       },
       applySnapshot(pack, meta) {
-        if (!pack) return;
+        if (!pack || !pack.player || !pack.enemy) return;
+        try {
         const rev = inst => {
           const card = CARDS_DB[inst.cid];
           if (!card) return null;
@@ -6821,12 +6824,12 @@
           battle: s.battle.map(rev).filter(Boolean), mana: s.mana.map(rev).filter(Boolean), grave: s.grave.map(rev).filter(Boolean),
           manaChargedThisTurn: s.mc, playedThisTurn: s.pl, attackedThisTurn: s.at
         });
-        // ホスト視点の player/enemy を、ゲスト視点へ入れ替え
+        // ホスト視点の player/enemy を、ゲスト視点へ入れ替え（pack自体が盤面データ）
         const hostPlayer = revSide(pack.player);
         const hostEnemy = revSide(pack.enemy);
         const oldOver = G ? G.over : false;
         G = {
-          turn: pack.g.turn, active: pack.g.active, over: pack.g.over,
+          turn: pack.turn, active: pack.active, over: pack.over,
           extraTurnPending: null, extraTurnForfeit: null,
           difficulty: selectedDifficulty, reward: 0,
           enemyName: this.remoteName || '対戦相手',
@@ -6839,6 +6842,7 @@
           openGenericModal('⚔️ 対戦終了', '<p class=\"text-xs text-slate-200 text-center py-2\">勝敗が決しました。ホームへ戻ります。</p>', [{ label: 'ホームへ', cls: 'px-4 py-2 rounded-xl bg-slate-700 text-xs font-bold text-white', onClick: () => { closeGenericModal(); openScreen('home'); } }], false);
         }
         renderBattle();
+        } catch (e) { console.error('applySnapshot error:', e); }
       },
 
       /* ---- 選択依頼（ホストがゲストに対象選択を委ねる） ---- */
