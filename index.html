@@ -6545,7 +6545,8 @@
         }
       },
       async logout() {
-        if (this.sb && this.user) { try { await this.sb.from('dm_players').delete().eq('id', this.user.id); } catch (e) {} }
+        if (this._hbTimer) { clearInterval(this._hbTimer); this._hbTimer = null; }
+        if (this.sb && this.user) { try { this.sb.from('dm_players').delete().eq('id', this.user.id); } catch (e) {} }
         if (this.sb) await this.sb.auth.signOut();
         this.leaveMatch();
         this.user = null; this.name = null;
@@ -6556,24 +6557,35 @@
       async joinLobby() {
         if (!this.sb || this.lobbyCh) return;
         if (this._lobbyTimer) clearInterval(this._lobbyTimer);
+        if (this._hbTimer) clearInterval(this._hbTimer);
         this.lobbyCh = this.sb.channel('dm-lobby-db');
         this.lobbyCh
+          // Realtime通知では「取得だけ」を行う。upsertを書かないのでループが起きない
           .on('postgres_changes', { event: '*', schema: 'public', table: 'dm_players' }, () => this.refreshLobbyRows())
           .on('postgres_changes', { event: '*', schema: 'public', table: 'dm_matches' }, ({ payload }) => this.onMatchRow(payload))
           .subscribe();
         await this.refreshLobbyRows();
-        this._lobbyTimer = setInterval(() => this.refreshLobbyRows(), 60000); // 3分以内の更新者のみ表示するため自rowも更新
+        // 心拍：45秒ごとに自分の行だけ更新（通知を受けた他クライアントは取得のみ）
+        this._hbTimer = setInterval(() => this.heartbeat(), 45000);
+      },
+      async heartbeat() {
+        if (!this.sb || !this.user || !this.lobbyCh) return;
+        try { await this.sb.from('dm_players').upsert({ id: this.user.id, name: this.name, updated_at: new Date().toISOString() }); } catch (e) {}
       },
       async refreshLobbyRows() {
         if (!this.sb || !this.user) return;
-        try {
-          const since = new Date(Date.now() - 3 * 60 * 1000).toISOString();
-          await this.sb.from('dm_players').upsert({ id: this.user.id, name: this.name, updated_at: new Date().toISOString() });
-          const { data, error } = await this.sb.from('dm_players').select('id, name, updated_at').gte('updated_at', since);
-          if (error) { this.dbErr('ロビー読み込み', error); return; }
-          this.lobbyRows = (data || []).filter(p => p.id !== this.user.id);
-          renderOnlineModal();
-        } catch (e) { console.error('refreshLobbyRows error:', e); }
+        // 連続通知でもリクエストが爆発しないよう300msで間引く
+        if (this._refreshTimer) return;
+        this._refreshTimer = setTimeout(async () => {
+          this._refreshTimer = null;
+          try {
+            const since = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+            const { data, error } = await this.sb.from('dm_players').select('id, name, updated_at').gte('updated_at', since);
+            if (error) { this.dbErr('ロビー読み込み', error); return; }
+            this.lobbyRows = (data || []).filter(p => p.id !== this.user.id);
+            renderOnlineModal();
+          } catch (e) { console.error('refreshLobbyRows error:', e); }
+        }, 300);
       },
       lobbyPlayers() { return this.lobbyRows || []; },
       async invite(p) {
