@@ -6766,6 +6766,8 @@
       },
       leaveMatch() {
         this._firstAnnounced = false;
+        this._outbox = [];
+        if (this._flushTimer) { clearInterval(this._flushTimer); this._flushTimer = null; }
         if (this.matchCh) { this.matchCh.send({ type: 'broadcast', event: 'msg', payload: { t: 'left', _id: 'l' + Date.now().toString(36) } }); this.sb.removeChannel(this.matchCh); }
         if (this.sb && this.matchId) {
           if (this.myRole === 'host') { try { this.sb.from('dm_matches').update({ status: 'finished' }).eq('id', this.matchId); } catch (e) {} }
@@ -6779,13 +6781,44 @@
       },
 
       /* ---- 送受信 ---- */
+      _outbox: [],           // 送信失敗時に再送するキュー（ネット断対策）
+      _flushTimer: null,
+      _flushing: false,
+      _flushOutbox() {
+        if (!this.sb || !this.inMatch || !this.matchId || !this._outbox.length) return;
+        if (this._flushing) return;
+        this._flushing = true;
+        const batch = this._outbox.splice(0, 10);
+        const insertOne = i => {
+          if (i >= batch.length) { this._flushing = false; return; }
+          this.sb.from('dm_events').insert({ match_id: this.matchId, payload: batch[i] }).then(({ error }) => {
+            if (error) {
+              batch.slice(i).forEach(m => { if (this._outbox.length < 100) this._outbox.push(m); });
+              this._flushing = false;
+            } else { insertOne(i + 1); }
+          }).catch(() => {
+            batch.slice(i).forEach(m => { if (this._outbox.length < 100) this._outbox.push(m); });
+            this._flushing = false;
+          });
+        };
+        insertOne(0);
+      },
       send(event, payload) {
         const msg = Object.assign({ ev: event, _id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7) }, payload);
-        if (this.matchCh) this.matchCh.send({ type: 'broadcast', event: 'msg', payload: msg });
-        // Realtimeが効かない環境向けにDBにも記録（ポーリング側で拾われる）
+        if (this.matchCh) { try { this.matchCh.send({ type: 'broadcast', event: 'msg', payload: msg }); } catch (e) {} }
+        // DBにも記録（ポーリング配信）。失敗したら再送キューへ（ネット断でも後で届く）
         if (this.sb && this.inMatch && this.matchId) {
           this.sb.from('dm_events').insert({ match_id: this.matchId, payload: msg }).then(({ error }) => {
-            if (error && !this._evtWarned) { this._evtWarned = true; this.dbErr('イベント送信(dm_events INSERT)', error); }
+            if (error) {
+              if (this._outbox.length < 100) this._outbox.push(msg);
+              if (!this._evtWarned) { this._evtWarned = true; showToast('🌐 通信が不安定です。操作は自動で再送されます', 'warn'); }
+              if (!this._flushTimer) this._flushTimer = setInterval(() => this._flushOutbox(), 3000);
+            } else {
+              this._flushOutbox(); // 成功したら溜まっていた分を再送
+            }
+          }).catch(() => {
+            if (this._outbox.length < 100) this._outbox.push(msg);
+            if (!this._flushTimer) this._flushTimer = setInterval(() => this._flushOutbox(), 3000);
           });
         }
       },
